@@ -6,6 +6,9 @@ export restore_loader
 export create_caches
 export restore_caches
 
+export cache_entry_key
+export verify_caches
+
 export load_header_and_module
 export load_from_cache
 
@@ -60,7 +63,7 @@ function setup_cache(
 
     cmd_env = addenv(cmd, ((x -> join(x, "=")).(env_vars)))
 
-    cmd_script = "Base.include_package_for_output($(repr(pkg)), $(repr(abspath(input))), $(repr(depot_path)), $(repr(dl_load_path)), $(repr(load_path)), $(repr(Pair{Base.PkgId, UInt128}[])), nothing,)"
+    cmd_script = "Base.include_package_for_output($(repr(pkg)), $(repr(abspath(input))), $(repr(depot_path)), $(repr(dl_load_path)), $(repr(load_path)), $(repr(concrete_deps)), nothing,)"
 
     return cmd_env, cmd_script
 end
