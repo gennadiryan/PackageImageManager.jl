@@ -265,12 +265,23 @@ function verify_caches(
     cmd = Base.julia_cmd(joinpath(Sys.BINDIR, Base.isdebugbuild() ? "julia-debug" : "julia"); cpu_target=nothing)
     cmd = Cmd([cmd.exec..., flags.exec..., "--startup-file=no", "--history-file=no",])
 
+    # The child reads its program from stdin, and a stdin-fed Julia **exits 0 even when the
+    # program throws** -- it also carries on executing subsequent top-level statements. So
+    # `success` is meaningless here unless the script sets the exit status itself: hence the
+    # explicit `exit(0)` / `exit(1)`. Errors *do* abort the enclosing `let`, which is what
+    # makes the success path unreachable after a failed restore.
     cmd_script = join([
+        "try;",
         "let;",
         "sv = $(_bootstrap_expr_restore());",
         "loader = sv[1][1];",
         "deps = Pair{Pair{Base.PkgId, UInt128}, Module}[];",
         ["push!(deps, Base.invokelatest(loader.load_module_entry, $(repr(v)), nothing, Base.invokelatest(loader.get_loaded_modules,)));\nisa(deps[end].second, Module) || error($(repr("Failed to restore $(v)")));" for (k, v) = precompiled_deps]...,
+        "end;",
+        "exit(0);",
+        "catch e;",
+        "Base.display_error(stderr, e, catch_backtrace());",
+        "exit(1);",
         "end;",
     ], "\n")
 
