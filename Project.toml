@@ -2,3 +2,6 @@ name = "PackageImageManager"
 uuid = "20bd25a9-9a7a-458f-8719-9a71c718a6ac"
 version = "0.1.0"
 authors = ["Gennadi Ryan <gennadiryan@gmail.com>"]
+
+[compat]
+julia = "1.12"
