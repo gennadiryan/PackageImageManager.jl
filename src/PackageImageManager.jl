@@ -207,6 +207,85 @@ function restore_loader()
 end
 
 
+## Cache inspection and verification
+
+
+# Validate a cache file and recover its `(pkg, build_id)` key *without* creating any module
+# in this process. `build_id.hi` is the header checksum and `build_id.lo` is recorded in the
+# header; they are composed here exactly as `Base` composes them when loading a cache, so
+# the result equals `Base.module_build_id` of the module the file would produce.
+function cache_entry_key(
+    cachepath::String,
+    ocachepath::Union{String, Nothing}=nothing,
+)
+    io = open(cachepath, "r")
+
+    try
+        checksum = Base.isvalid_cache_header(io)
+
+        if iszero(checksum)
+            error("Invalid header in cache file $(repr(cachepath))")
+        end
+
+        header = Base.parse_cache_header(io, cachepath)
+
+        if !(isnothing(header))
+            if (!(isnothing(ocachepath))) && (!(Base.isvalid_pkgimage_crc(io, ocachepath)))
+                error("Invalid image crc for $(repr(ocachepath))")
+            end
+            if !(Base.isvalid_file_crc(io))
+                error("Invalid file crc in cache file $(repr(cachepath))")
+            end
+        end
+
+        pkg, build_id_lo = header[1][1]
+
+        return Pair{Base.PkgId, UInt128}(pkg, (UInt128(checksum) << 64) | (build_id_lo % UInt64))
+    finally
+        close(io)
+    end
+end
+
+
+# Load-verify a whole chain of caches in a *throwaway child process*, in dependency order.
+# Verifying in a child is what keeps the driver's module table clean: registering each
+# freshly built module in the driver collides with anything already loaded there
+# (`Replacing module ...`) and leaves duplicate `(PkgId, build_id)` keys that
+# `get_loaded_modules` cannot tell apart. The child also exercises the restore path a
+# consumer would actually use.
+function verify_caches(
+    precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, String}},
+    flags::Cmd=``,
+    internal_stderr::IO=stderr,
+    internal_stdout::IO=stdout,
+)
+    @nospecialize internal_stderr internal_stdout
+
+    cmd = Base.julia_cmd(joinpath(Sys.BINDIR, Base.isdebugbuild() ? "julia-debug" : "julia"); cpu_target=nothing)
+    cmd = Cmd([cmd.exec..., flags.exec..., "--startup-file=no", "--history-file=no",])
+
+    cmd_script = join([
+        "let;",
+        "sv = $(_bootstrap_expr_restore());",
+        "loader = sv[1][1];",
+        "deps = Pair{Pair{Base.PkgId, UInt128}, Module}[];",
+        ["push!(deps, Base.invokelatest(loader.load_module_entry, $(repr(v)), nothing, Base.invokelatest(loader.get_loaded_modules,)));\nisa(deps[end].second, Module) || error($(repr("Failed to restore $(v)")));" for (k, v) = precompiled_deps]...,
+        "end;",
+    ], "\n")
+
+    cmd_pipeline = pipeline(cmd; stdout=internal_stdout, stderr=internal_stderr,)
+    cmd_io = open(cmd_pipeline, "w", stdout)
+
+    try
+        write(cmd_io.in, cmd_script)
+    finally
+        close(cmd_io)
+    end
+
+    return success(cmd_io)
+end
+
+
 ## Create/restore utilities
 
 
@@ -264,16 +343,13 @@ function create_cache_with_deps_verify(
 )
     cmd_io = create_cache_with_deps(pkg, input, output, concrete_deps, precompiled_deps; flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
     if success(cmd_io)
-        sv::Core.SimpleVector = Core.eval(@__MODULE__, Meta.parseall(_bootstrap_expr_restore()))
+        # Validate the produced cache and recover its key from the header alone. The module
+        # is deliberately *not* loaded here: doing so registers every freshly built module
+        # in the driver process. Load-verification of the chain happens once, in a child,
+        # via `verify_caches`.
+        entry::Pair{Base.PkgId, UInt128} = cache_entry_key(output, nothing)
 
-        if (length(sv[1]) == 1) && (isa(sv[1][1], Module))
-            loader::Module = sv[1][1]
-            entry::Pair{Pair{Base.PkgId, UInt128}, Module} = Core.invokelatest(loader.load_module_entry, output, nothing, Core.invokelatest(loader.get_loaded_modules))
-
-            return entry
-        else
-            error("Failed to load compiled $(Base._pkg_str(_bootstrap_pkg)) from source $(repr(input)) to path $(repr(output))")
-        end
+        return entry
     else
         error("Failed to compile $(Base._pkg_str(pkg)) from source $(repr(input)) to path $(repr(output))")
     end
