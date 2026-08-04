@@ -248,11 +248,12 @@ end
 
 
 # Load-verify a whole chain of caches in a *throwaway child process*, in dependency order.
-# Verifying in a child is what keeps the driver's module table clean: registering each
-# freshly built module in the driver collides with anything already loaded there
-# (`Replacing module ...`) and leaves duplicate `(PkgId, build_id)` keys that
-# `get_loaded_modules` cannot tell apart. The child also exercises the restore path a
-# consumer would actually use.
+# A child is the right place for it: loading every freshly built module in the driver appends
+# to `Base.loaded_modules_order` and `Base.loaded_precompiles`, collides with anything already
+# loaded there (`Replacing module ...`), and leaves duplicate `(PkgId, build_id)` keys that
+# `get_loaded_modules` cannot tell apart. Nothing downstream needs those loads -- the build id
+# an entry spec carries comes from `cache_entry_key` -- so this is a whole-chain sanity check
+# only, and it exercises the restore path a consumer would actually use.
 function verify_caches(
     precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, String}},
     flags::Cmd=``,
@@ -366,25 +367,35 @@ function create_caches(
     cacheflags::Base.CacheFlags=Base.CacheFlags(),
     internal_stderr::IO=stderr,
     internal_stdout::IO=stdout,
+    verify::Bool=true,
 )
     precompiled_srcs = [Pair{Pair{Base.PkgId, UInt128}, String}(Pair{Base.PkgId, UInt128}(k, UInt128(0)), v) for (k, v) = collect(zip(pkgs, inputs))]
     precompiled_dests = Pair{Pair{Base.PkgId, UInt128}, String}[]
-    precompiled_entries = Pair{Pair{Base.PkgId, UInt128}, Module}[]
+    precompiled_entries = Pair{Base.PkgId, UInt128}[]
 
     try
         for (srcpair, destpath) = zip(precompiled_srcs, outputs)
             entry = create_cache_with_deps_verify(srcpair.first.first, srcpair.second, destpath, Pair{Base.PkgId, UInt128}[concrete_deps...], Pair{Pair{Base.PkgId, UInt128}, String}[precompiled_deps..., precompiled_dests...,]; flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
-            push!(precompiled_dests, Pair{Pair{Base.PkgId, UInt128}, String}(entry.first, destpath))
+            push!(precompiled_dests, Pair{Pair{Base.PkgId, UInt128}, String}(entry, destpath))
             push!(precompiled_entries, entry)
         end
     catch e
         rethrow(e)
     end
 
+    # Optional, and cheap relative to what it replaces: one child process load-verifies the
+    # whole chain once, instead of the driver loading every link as it is built. The build
+    # ids the entry spec carries no longer depend on this running at all.
+    if verify
+        if !(verify_caches(Pair{Pair{Base.PkgId, UInt128}, String}[precompiled_deps..., precompiled_dests...,], flags, internal_stderr, internal_stdout,))
+            error("Failed to verify built caches by restoring them in a child process")
+        end
+    end
+
     return precompiled_srcs, precompiled_dests, precompiled_entries
 end
 
-create_caches(pkgs::Vector{Base.PkgId}, inputs::Vector{String}, outputs::Vector{String},) = create_caches(pkgs, inputs, outputs, Pair{Base.PkgId, UInt128}[], Pair{Pair{Base.PkgId, UInt128}, String}[],)
+create_caches(pkgs::Vector{Base.PkgId}, inputs::Vector{String}, outputs::Vector{String}; verify::Bool=true,) = create_caches(pkgs, inputs, outputs, Pair{Base.PkgId, UInt128}[], Pair{Pair{Base.PkgId, UInt128}, String}[]; verify=verify,)
 
 
 ## Registration machinery
@@ -605,8 +616,14 @@ end
 # end
 
 
-function load_module_entry(cachepath::String, ocachepath::Union{String, Nothing}, deps::Vector{Pair{Pair{Base.PkgId, UInt128}, Module}})
-    result = load_header_and_module(cachepath, ocachepath, deps)
+# Note on `register`: it is threaded to `Base._include_from_serialized`, where it gates only
+# `Base.register_root_module` -- i.e. the `Base.loaded_modules` name table, and with it the
+# `Replacing module ...` path. `Base.register_restored_modules` still runs unconditionally, so
+# `loaded_modules_order`, `loaded_precompiles` and `pkgorigins` are populated either way. Use
+# it to avoid clobbering a name binding, not to load a module invisibly. If you only need a
+# cache's `(pkg, build_id)` key, use `cache_entry_key` and load nothing.
+function load_module_entry(cachepath::String, ocachepath::Union{String, Nothing}, deps::Vector{Pair{Pair{Base.PkgId, UInt128}, Module}}; register::Bool=true,)
+    result = load_header_and_module(cachepath, ocachepath, deps; register=register,)
     _, ((key, _), mod) = result
     return Pair(Pair(key, Base.module_build_id(mod)), mod)
 end
