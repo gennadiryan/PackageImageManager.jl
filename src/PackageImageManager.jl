@@ -84,7 +84,23 @@ function create_cache(
     cmd_pipeline = pipeline(cmd_env; stdout=internal_stdout, stderr=internal_stderr,)
     cmd_io = open(cmd_pipeline, "w", stdout)
 
-    cmd_script = join((isa(prelude, Nothing) ? [cmd_script] : [prelude, cmd_script]), "\n")
+    # A stdin-fed child exits 0 even when its program throws, and carries on to the next
+    # top-level statement (see the note in `verify_caches`), so `success` below can only be
+    # trusted if the script sets its own status. `exit(1)` on failure is what makes both the
+    # check and the error it raises reachable at all; `exit(0)` on success is safe, because
+    # `--output-ji` is written from the atexit hook either way and the produced cache is
+    # byte-identical. A failure in `prelude` -- a dependency image that will not restore in
+    # the child -- now reports as a precompilation failure instead of surfacing later as a
+    # missing output file.
+    cmd_script = join([
+        "try;",
+        (isa(prelude, Nothing) ? [cmd_script] : [prelude, cmd_script])...,
+        "exit(0);",
+        "catch e;",
+        "Base.display_error(stderr, e, catch_backtrace());",
+        "exit(1);",
+        "end;",
+    ], "\n")
 
     try
         write(cmd_io.in, cmd_script)
@@ -104,7 +120,7 @@ function create_cache(
         return cmd_io
     end
 
-    error("Failed to precompile")
+    error("Failed to precompile $(Base._pkg_str(pkg)) from source $(repr(input)) to path $(repr(output))")
 end
 
 
