@@ -342,19 +342,25 @@ function create_cache_with_deps(
     output::String,
     concrete_deps::Vector{Pair{Base.PkgId, UInt128}},
     precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, String}};
+    prelude_lines::Vector{String}=String[],
     flags::Cmd=``,
     cacheflags::Base.CacheFlags=Base.CacheFlags(),
     internal_stderr::IO=stderr,
     internal_stdout::IO=stdout,
 )
-    prelude = join([
+    prelude_parts = String[]
+    # User-supplied prelude lines (e.g., objectid patch handler registration) run first
+    append!(prelude_parts, prelude_lines)
+    # Then the standard dep-restoration prelude
+    append!(prelude_parts, [
         "let;",
         "sv = $(_bootstrap_expr_restore());",
         "loader = sv[1][1];",
         "deps = Pair{Pair{Base.PkgId, UInt128}, Module}[];",
         ["push!(deps, Base.invokelatest(loader.load_module_entry, $(repr(v)), nothing, Base.invokelatest(loader.get_loaded_modules,)));\nisa(deps[end].second, Module) || error();" for (k, v) = precompiled_deps]...,
         "end;",
-    ], "\n")
+    ])
+    prelude = join(prelude_parts, "\n")
     return create_cache(pkg, input, output, concrete_deps, prelude, flags, cacheflags, internal_stderr, internal_stdout,)
 end
 
@@ -364,12 +370,13 @@ function create_cache_with_deps_verify(
     output::String,
     concrete_deps::Vector{Pair{Base.PkgId, UInt128}},
     precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, String}};
+    prelude_lines::Vector{String}=String[],
     flags::Cmd=``,
     cacheflags::Base.CacheFlags=Base.CacheFlags(),
     internal_stderr::IO=stderr,
     internal_stdout::IO=stdout,
 )
-    cmd_io = create_cache_with_deps(pkg, input, output, concrete_deps, precompiled_deps; flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
+    cmd_io = create_cache_with_deps(pkg, input, output, concrete_deps, precompiled_deps; prelude_lines=prelude_lines, flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
     if success(cmd_io)
         # Validate the produced cache and recover its key from the header alone. The module
         # is deliberately *not* loaded here: doing so registers every freshly built module
@@ -390,6 +397,7 @@ function create_caches(
     outputs::Vector{String},
     concrete_deps::Vector{Pair{Base.PkgId, UInt128}},
     precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, String}};
+    prelude_lines::Vector{String}=String[],
     flags::Cmd=``,
     cacheflags::Base.CacheFlags=Base.CacheFlags(),
     internal_stderr::IO=stderr,
@@ -402,7 +410,7 @@ function create_caches(
 
     try
         for (srcpair, destpath) = zip(precompiled_srcs, outputs)
-            entry = create_cache_with_deps_verify(srcpair.first.first, srcpair.second, destpath, Pair{Base.PkgId, UInt128}[concrete_deps...], Pair{Pair{Base.PkgId, UInt128}, String}[precompiled_deps..., precompiled_dests...,]; flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
+            entry = create_cache_with_deps_verify(srcpair.first.first, srcpair.second, destpath, Pair{Base.PkgId, UInt128}[concrete_deps...], Pair{Pair{Base.PkgId, UInt128}, String}[precompiled_deps..., precompiled_dests...,]; prelude_lines=prelude_lines, flags=flags, cacheflags=cacheflags, internal_stderr=internal_stderr, internal_stdout=internal_stdout,)
             push!(precompiled_dests, Pair{Pair{Base.PkgId, UInt128}, String}(entry, destpath))
             push!(precompiled_entries, entry)
         end
@@ -422,7 +430,7 @@ function create_caches(
     return precompiled_srcs, precompiled_dests, precompiled_entries
 end
 
-create_caches(pkgs::Vector{Base.PkgId}, inputs::Vector{String}, outputs::Vector{String}; verify::Bool=true,) = create_caches(pkgs, inputs, outputs, Pair{Base.PkgId, UInt128}[], Pair{Pair{Base.PkgId, UInt128}, String}[]; verify=verify,)
+create_caches(pkgs::Vector{Base.PkgId}, inputs::Vector{String}, outputs::Vector{String}; prelude_lines::Vector{String}=String[], verify::Bool=true,) = create_caches(pkgs, inputs, outputs, Pair{Base.PkgId, UInt128}[], Pair{Pair{Base.PkgId, UInt128}, String}[]; prelude_lines=prelude_lines, verify=verify,)
 
 
 ## Registration machinery
