@@ -391,6 +391,52 @@ function create_cache_with_deps_verify(
 end
 
 
+# Like `create_cache_with_deps`, but produces a native object file (.o) alongside
+# the .ji via `--output-o`, and supports deps that were linked into .so files.
+#
+# The `precompiled_deps` type uses `Pair{String, Union{String, Nothing}}` for each
+# dep: `(ji_path, so_path_or_nothing)`. When `so_path` is not `nothing`, the dep
+# is loaded via `jl_restore_package_image_from_file` (the native code path).
+# When `nothing`, the dep is loaded via `jl_restore_incremental` (ji-only path).
+#
+# The caller is responsible for:
+#   1. Linking each .o into a .so (e.g., via scripts/link-pkgimage.sh)
+#   2. Patching the .ji with the .so CRC (done by link-pkgimage.sh)
+#   3. Passing the linked (ji_path, so_path) pairs as precompiled_deps
+#      to downstream packages
+#
+# This function does NOT perform linking or .ji patching.
+function create_cache_with_deps_native(
+    pkg::Base.PkgId,
+    input::String,
+    output::String,
+    output_o::String,
+    concrete_deps::Vector{Pair{Base.PkgId, UInt128}},
+    precompiled_deps::Vector{Pair{Pair{Base.PkgId, UInt128}, Pair{String, Union{String, Nothing}}}};
+    prelude_lines::Vector{String}=String[],
+    flags::Cmd=``,
+    cacheflags::Base.CacheFlags=Base.CacheFlags(),
+    internal_stderr::IO=stderr,
+    internal_stdout::IO=stdout,
+)
+    prelude_parts = String[]
+    # User-supplied prelude lines run first
+    append!(prelude_parts, prelude_lines)
+    # Then the standard dep-restoration prelude, with optional .so paths
+    append!(prelude_parts, [
+        "let;",
+        "sv = $(_bootstrap_expr_restore());",
+        "loader = sv[1][1];",
+        "deps = Pair{Pair{Base.PkgId, UInt128}, Module}[];",
+        ["push!(deps, Base.invokelatest(loader.load_module_entry, $(repr(v.first)), $(repr(v.second)), Base.invokelatest(loader.get_loaded_modules,)));\nisa(deps[end].second, Module) || error($(repr("Failed to restore $(k)")));" for (k, v) = precompiled_deps]...,
+        "end;",
+    ])
+    prelude = join(prelude_parts, "\n")
+    native_flags = Cmd([flags.exec..., "--output-o", output_o])
+    return create_cache(pkg, input, output, concrete_deps, prelude, native_flags, cacheflags, internal_stderr, internal_stdout,)
+end
+
+
 function create_caches(
     pkgs::Vector{Base.PkgId},
     inputs::Vector{String},
